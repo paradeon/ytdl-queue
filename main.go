@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -217,6 +219,20 @@ func resolveQueueArgs(args []string, queueDir string) ([]string, error) {
 
 // ─── Core download logic ──────────────────────────────────────────────────────
 
+// pipeFilteredStderr reads r line by line and writes to w, dropping the noisy
+// Python ResourceWarning lines yt-dlp emits when interrupted with Ctrl+C.
+func pipeFilteredStderr(r io.Reader, w io.Writer) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.Contains(line, "Exception ignored while finalizing") ||
+			strings.Contains(line, "ResourceWarning: unclosed") {
+			continue
+		}
+		fmt.Fprintln(w, line)
+	}
+}
+
 type runConfig struct {
 	ytdlp    string
 	sleepMin int
@@ -280,9 +296,16 @@ func processQueue(path string, cfg runConfig) error {
 
 	cmd := exec.Command(cfg.ytdlp, args...)
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("stderr pipe: %w", err)
+	}
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("yt-dlp start: %w", err)
+	}
+	pipeFilteredStderr(stderrPipe, os.Stderr)
+	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("yt-dlp: %w", err)
 	}
 
