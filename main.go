@@ -82,7 +82,7 @@ func configPath() string {
 		home, _ := os.UserHomeDir()
 		base = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "ytdlp-queue", "config")
+	return filepath.Join(base, "ytdl-queue", "config")
 }
 
 func loadConfig() appConfig {
@@ -136,8 +136,8 @@ func loadConfig() appConfig {
 	return cfg
 }
 
-const defaultConfigText = `# ytdlp-queue configuration
-# https://github.com/paradeon/ytdlp-queue
+const defaultConfigText = `# ytdl-queue configuration
+# https://github.com/paradeon/ytdl-queue
 #
 # Keys and their built-in defaults are shown below.
 # Uncomment and edit any line to override.
@@ -532,7 +532,7 @@ func cmdRun(args []string) int {
 
 	if len(fs.Args()) == 0 {
 		fmt.Fprintln(os.Stderr, "error: no items specified")
-		fmt.Fprintln(os.Stderr, "usage: ytdlp-queue run [flags] <num|file>...")
+		fmt.Fprintln(os.Stderr, "usage: ytdl-queue run [flags] <num|file>...")
 		return 1
 	}
 
@@ -660,14 +660,14 @@ func cmdConfig(args []string) int {
 // ─── Entry point ──────────────────────────────────────────────────────────────
 
 func printUsage() {
-	fmt.Printf(`ytdlp-queue %s — run downloads from queue files written by the browser extension
+	fmt.Printf(`ytdl-queue %s — run downloads from queue files written by the browser extension
 
 Usage:
-  ytdlp-queue list   [--done] [<dir>]
-  ytdlp-queue run    [flags]  <file.queue.json>...
-  ytdlp-queue watch  [flags]  [<dir>]
-  ytdlp-queue config
-  ytdlp-queue <file.queue.json>...    (shorthand for run)
+  ytdl-queue list   [--done] [<dir>]
+  ytdl-queue run    [flags]  <file.queue.json>...
+  ytdl-queue watch  [flags]  [<dir>]
+  ytdl-queue config
+  ytdl-queue <file.queue.json>...    (shorthand for run)
 
 Defaults are read from %s.
 CLI flags always override the config file.
@@ -697,14 +697,14 @@ watch flags:
   --retry-delay <n>   initial retry wait in seconds (default: 30)
 
 Examples:
-  ytdlp-queue list
-  ytdlp-queue list --done
-  ytdlp-queue run 1
-  ytdlp-queue run 1 3
-  ytdlp-queue run --dir ~/Videos 1 2
-  ytdlp-queue run iyf_bkV6eZZM1KD.queue.json
-  ytdlp-queue watch
-  ytdlp-queue watch --dir ~/Videos
+  ytdl-queue list
+  ytdl-queue list --done
+  ytdl-queue run 1
+  ytdl-queue run 1 3
+  ytdl-queue run --dir ~/Videos 1 2
+  ytdl-queue run iyf_bkV6eZZM1KD.queue.json
+  ytdl-queue watch
+  ytdl-queue watch --dir ~/Videos
 `, version, configPath())
 }
 
