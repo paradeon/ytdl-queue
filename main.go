@@ -66,7 +66,7 @@ type appConfig struct {
 
 func defaultAppConfig() appConfig {
 	return appConfig{
-		QueueDir:   "~/.local/share/ytdl-queue-ext/queue",
+		QueueDir:   "~/.local/share/ytdl-queue/queue",
 		Ytdlp:      "yt-dlp",
 		SleepMin:   3,
 		SleepMax:   8,
@@ -144,7 +144,7 @@ const defaultConfigText = `# ytdl-queue configuration
 
 # Directory scanned by 'list' and 'watch'. Must match the browser extension's
 # queue directory setting. ~ is expanded.
-queue_dir = ~/.local/share/ytdl-queue-ext/queue
+queue_dir = ~/.local/share/ytdl-queue/queue
 
 # Path to the yt-dlp binary
 ytdlp = yt-dlp
