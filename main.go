@@ -182,6 +182,39 @@ func resolveQueueDir(ac appConfig, positional []string) (string, bool) {
 	return "", false
 }
 
+// resolveQueueArgs converts each arg to a file path.
+// A positive integer is looked up by position in the pending queue (same
+// order as 'list'); anything else is used as a literal file path.
+func resolveQueueArgs(args []string, queueDir string) ([]string, error) {
+	// Only glob the directory if at least one numeric arg is present.
+	var matches []string
+	for _, a := range args {
+		if n, err := strconv.Atoi(a); err == nil && n >= 1 {
+			if matches == nil {
+				var err error
+				matches, err = filepath.Glob(filepath.Join(expandHome(queueDir), "*.queue.json"))
+				if err != nil {
+					return nil, fmt.Errorf("scan queue dir: %w", err)
+				}
+			}
+			if n > len(matches) {
+				return nil, fmt.Errorf("item %d not found (queue has %d pending items)", n, len(matches))
+			}
+		}
+	}
+
+	paths := make([]string, 0, len(args))
+	for _, a := range args {
+		n, err := strconv.Atoi(a)
+		if err != nil || n < 1 {
+			paths = append(paths, a)
+		} else {
+			paths = append(paths, matches[n-1])
+		}
+	}
+	return paths, nil
+}
+
 // ─── Core download logic ──────────────────────────────────────────────────────
 
 type runConfig struct {
@@ -387,18 +420,24 @@ func cmdRun(args []string) int {
 	ac := loadConfig()
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	ytdlp    := fs.String("ytdlp",    ac.Ytdlp,    "path to yt-dlp binary")
-	sleepMin := fs.Int("sleep-min",   ac.SleepMin,  "min sleep between episodes (seconds)")
-	sleepMax := fs.Int("sleep-max",   ac.SleepMax,  "max sleep between episodes (seconds)")
-	output   := fs.String("output",   ac.Output,    "yt-dlp output template (-o)")
-	dir      := fs.String("dir",      ac.Dir,       "download directory (yt-dlp -P)")
-	markDone := fs.Bool("mark-done",  true,         "rename .queue.json to .queue.json.done on success")
+	ytdlp     := fs.String("ytdlp",     ac.Ytdlp,    "path to yt-dlp binary")
+	sleepMin  := fs.Int("sleep-min",    ac.SleepMin,  "min sleep between episodes (seconds)")
+	sleepMax  := fs.Int("sleep-max",    ac.SleepMax,  "max sleep between episodes (seconds)")
+	output    := fs.String("output",    ac.Output,    "yt-dlp output template (-o)")
+	dir       := fs.String("dir",       ac.Dir,       "download directory (yt-dlp -P)")
+	queueDir  := fs.String("queue-dir", ac.QueueDir,  "queue directory (used when resolving item numbers)")
+	markDone  := fs.Bool("mark-done",   true,         "rename .queue.json to .queue.json.done on success")
 	_ = fs.Parse(args)
 
-	files := fs.Args()
-	if len(files) == 0 {
-		fmt.Fprintln(os.Stderr, "error: no queue files specified")
-		fmt.Fprintln(os.Stderr, "usage: ytdlp-queue run [flags] <file.queue.json>...")
+	if len(fs.Args()) == 0 {
+		fmt.Fprintln(os.Stderr, "error: no items specified")
+		fmt.Fprintln(os.Stderr, "usage: ytdlp-queue run [flags] <num|file>...")
+		return 1
+	}
+
+	files, err := resolveQueueArgs(fs.Args(), *queueDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 
@@ -533,6 +572,7 @@ run flags:
   --sleep-max <n>     max sleep between episodes (seconds)
   --output <tmpl>     yt-dlp -o output template
   --dir <path>        download directory (yt-dlp -P), ~ is expanded
+  --queue-dir <path>  queue directory used when resolving item numbers
   --mark-done         rename .queue.json to .queue.json.done on success (default: true)
 
 watch flags:
@@ -546,8 +586,10 @@ watch flags:
 Examples:
   ytdlp-queue list
   ytdlp-queue list --done
+  ytdlp-queue run 1
+  ytdlp-queue run 1 3
+  ytdlp-queue run --dir ~/Videos 1 2
   ytdlp-queue run iyf_bkV6eZZM1KD.queue.json
-  ytdlp-queue run --dir ~/Videos iyf_*.queue.json
   ytdlp-queue watch
   ytdlp-queue watch --dir ~/Videos
 `, version, configPath())
