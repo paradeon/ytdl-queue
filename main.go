@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +46,113 @@ type EpisodeMeta struct {
 type QueueFiles struct {
 	InfoJSON string `json:"info_json"`
 	Cookies  string `json:"cookies"`
+}
+
+// ─── Config ───────────────────────────────────────────────────────────────────
+
+type appConfig struct {
+	Ytdlp    string
+	SleepMin int
+	SleepMax int
+	Output   string
+	Dir      string
+	Interval int
+}
+
+func defaultAppConfig() appConfig {
+	return appConfig{
+		Ytdlp:    "yt-dlp",
+		SleepMin: 3,
+		SleepMax: 8,
+		Interval: 30,
+	}
+}
+
+func configPath() string {
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		home, _ := os.UserHomeDir()
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(base, "ytdlp-queue", "config")
+}
+
+// loadConfig reads the config file; missing file is silently ignored.
+func loadConfig() appConfig {
+	cfg := defaultAppConfig()
+	data, err := os.ReadFile(configPath())
+	if err != nil {
+		return cfg
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		switch key {
+		case "ytdlp":
+			cfg.Ytdlp = val
+		case "sleep_min":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.SleepMin = n
+			}
+		case "sleep_max":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.SleepMax = n
+			}
+		case "output":
+			cfg.Output = val
+		case "dir":
+			cfg.Dir = val
+		case "interval":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.Interval = n
+			}
+		}
+	}
+	return cfg
+}
+
+const defaultConfigText = `# ytdlp-queue configuration
+# https://github.com/paradeon/ytdlp-queue
+#
+# Keys and their built-in defaults are shown below.
+# Uncomment and edit any line to override.
+
+# Path to the yt-dlp binary
+ytdlp = yt-dlp
+
+# Sleep injected between episode downloads (passed as --sleep-interval /
+# --max-sleep-interval to yt-dlp, in seconds)
+sleep_min = 3
+sleep_max = 8
+
+# Default download directory (yt-dlp -P). ~ is expanded.
+# dir = ~/Videos
+
+# yt-dlp output template (-o). Uncomment and set to override yt-dlp's default.
+# output = %(series)s/%(episode_number)02d - %(title)s.%(ext)s
+
+# Watch mode: how often to scan for new *.queue.json files (seconds)
+interval = 30
+`
+
+// ensureDefaultConfig writes the skeleton config on first run.
+func ensureDefaultConfig() {
+	p := configPath()
+	if _, err := os.Stat(p); err == nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(p, []byte(defaultConfigText), 0o644)
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -144,13 +252,15 @@ func processQueue(path string, cfg runConfig) error {
 // ─── Subcommands ──────────────────────────────────────────────────────────────
 
 func cmdRun(args []string) int {
+	ac := loadConfig()
+
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	ytdlp    := fs.String("ytdlp",    "yt-dlp", "path to yt-dlp binary")
-	sleepMin := fs.Int("sleep-min",   3,         "min sleep between episodes (seconds)")
-	sleepMax := fs.Int("sleep-max",   8,         "max sleep between episodes (seconds)")
-	output   := fs.String("output",  "",         "yt-dlp output template (-o)")
-	dir      := fs.String("dir",     "",         "download directory (yt-dlp -P)")
-	markDone := fs.Bool("mark-done", true,       "rename .queue.json to .queue.json.done on success")
+	ytdlp    := fs.String("ytdlp",    ac.Ytdlp,    "path to yt-dlp binary")
+	sleepMin := fs.Int("sleep-min",   ac.SleepMin,  "min sleep between episodes (seconds)")
+	sleepMax := fs.Int("sleep-max",   ac.SleepMax,  "max sleep between episodes (seconds)")
+	output   := fs.String("output",   ac.Output,    "yt-dlp output template (-o)")
+	dir      := fs.String("dir",      ac.Dir,       "download directory (yt-dlp -P)")
+	markDone := fs.Bool("mark-done",  true,         "rename .queue.json to .queue.json.done on success")
 	_ = fs.Parse(args)
 
 	files := fs.Args()
@@ -180,13 +290,15 @@ func cmdRun(args []string) int {
 }
 
 func cmdWatch(args []string) int {
+	ac := loadConfig()
+
 	fs := flag.NewFlagSet("watch", flag.ExitOnError)
-	ytdlp    := fs.String("ytdlp",    "yt-dlp", "path to yt-dlp binary")
-	sleepMin := fs.Int("sleep-min",   3,         "min sleep between episodes (seconds)")
-	sleepMax := fs.Int("sleep-max",   8,         "max sleep between episodes (seconds)")
-	output   := fs.String("output",  "",         "yt-dlp output template (-o)")
-	dir      := fs.String("dir",     "",         "download directory (yt-dlp -P)")
-	interval := fs.Int("interval",   30,         "directory polling interval (seconds)")
+	ytdlp    := fs.String("ytdlp",    ac.Ytdlp,    "path to yt-dlp binary")
+	sleepMin := fs.Int("sleep-min",   ac.SleepMin,  "min sleep between episodes (seconds)")
+	sleepMax := fs.Int("sleep-max",   ac.SleepMax,  "max sleep between episodes (seconds)")
+	output   := fs.String("output",   ac.Output,    "yt-dlp output template (-o)")
+	dir      := fs.String("dir",      ac.Dir,       "download directory (yt-dlp -P)")
+	interval := fs.Int("interval",    ac.Interval,  "directory polling interval (seconds)")
 	_ = fs.Parse(args)
 
 	positional := fs.Args()
@@ -203,7 +315,7 @@ func cmdWatch(args []string) int {
 		sleepMax: *sleepMax,
 		output:   *output,
 		dir:      *dir,
-		markDone: true, // always mark done in watch mode
+		markDone: true,
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -242,41 +354,71 @@ func cmdWatch(args []string) int {
 	}
 }
 
+func cmdConfig(args []string) int {
+	fs := flag.NewFlagSet("config", flag.ExitOnError)
+	_ = fs.Parse(args)
+
+	p := configPath()
+	ac := loadConfig()
+
+	orBlank := func(s, placeholder string) string {
+		if s == "" {
+			return placeholder
+		}
+		return s
+	}
+
+	fmt.Printf("Config file: %s\n\n", p)
+	fmt.Printf("  ytdlp     = %s\n", ac.Ytdlp)
+	fmt.Printf("  sleep_min = %d\n", ac.SleepMin)
+	fmt.Printf("  sleep_max = %d\n", ac.SleepMax)
+	fmt.Printf("  dir       = %s\n", orBlank(ac.Dir, "(not set)"))
+	fmt.Printf("  output    = %s\n", orBlank(ac.Output, "(not set)"))
+	fmt.Printf("  interval  = %d\n", ac.Interval)
+	return 0
+}
+
 // ─── Entry point ──────────────────────────────────────────────────────────────
 
 func printUsage() {
-	fmt.Print(`ytdlp-queue — run downloads from queue files written by the browser extension
+	fmt.Printf(`ytdlp-queue %s — run downloads from queue files written by the browser extension
 
 Usage:
-  ytdlp-queue run   [flags] <file.queue.json>...
-  ytdlp-queue watch [flags] <dir>
-  ytdlp-queue <file.queue.json>...         (shorthand for run)
+  ytdlp-queue run    [flags] <file.queue.json>...
+  ytdlp-queue watch  [flags] <dir>
+  ytdlp-queue config
+  ytdlp-queue <file.queue.json>...    (shorthand for run)
+
+Defaults are read from %s.
+CLI flags always override the config file.
 
 run flags:
-  --ytdlp <path>      yt-dlp binary (default: yt-dlp)
-  --sleep-min <n>     min sleep between episodes in seconds (default: 3)
-  --sleep-max <n>     max sleep between episodes in seconds (default: 8)
+  --ytdlp <path>      yt-dlp binary
+  --sleep-min <n>     min sleep between episodes (seconds)
+  --sleep-max <n>     max sleep between episodes (seconds)
   --output <tmpl>     yt-dlp -o output template
   --dir <path>        download directory (yt-dlp -P), ~ is expanded
   --mark-done         rename .queue.json to .queue.json.done on success (default: true)
 
 watch flags:
-  --ytdlp <path>      yt-dlp binary (default: yt-dlp)
-  --sleep-min <n>     min sleep in seconds (default: 3)
-  --sleep-max <n>     max sleep in seconds (default: 8)
+  --ytdlp <path>      yt-dlp binary
+  --sleep-min <n>     min sleep (seconds)
+  --sleep-max <n>     max sleep (seconds)
   --output <tmpl>     yt-dlp -o output template
   --dir <path>        download directory (yt-dlp -P)
-  --interval <n>      directory poll interval in seconds (default: 30)
+  --interval <n>      directory poll interval (seconds)
 
 Examples:
   ytdlp-queue run iyf_bkV6eZZM1KD.queue.json
   ytdlp-queue run --dir ~/Videos iyf_*.queue.json
   ytdlp-queue watch ~/.local/share/ytdlp-queue-ext/queue
   ytdlp-queue watch --dir ~/Videos ~/.local/share/ytdlp-queue-ext/queue
-`)
+`, version, configPath())
 }
 
 func main() {
+	ensureDefaultConfig()
+
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
@@ -288,12 +430,14 @@ func main() {
 		code = cmdRun(os.Args[2:])
 	case "watch":
 		code = cmdWatch(os.Args[2:])
+	case "config":
+		code = cmdConfig(os.Args[2:])
 	case "version", "--version":
 		fmt.Println(version)
 	case "help", "-h", "--help":
 		printUsage()
 	default:
-		code = cmdRun(os.Args[1:]) // implicit run
+		code = cmdRun(os.Args[1:])
 	}
 	os.Exit(code)
 }
