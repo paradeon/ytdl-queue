@@ -66,7 +66,7 @@ type appConfig struct {
 
 func defaultAppConfig() appConfig {
 	return appConfig{
-		QueueDir:   "~/.local/share/ytdlp-queue-ext/queue",
+		QueueDir:   "~/.local/share/ytdl-queue-ext/queue",
 		Ytdlp:      "yt-dlp",
 		SleepMin:   3,
 		SleepMax:   8,
@@ -144,7 +144,7 @@ const defaultConfigText = `# ytdl-queue configuration
 
 # Directory scanned by 'list' and 'watch'. Must match the browser extension's
 # queue directory setting. ~ is expanded.
-queue_dir = ~/.local/share/ytdlp-queue-ext/queue
+queue_dir = ~/.local/share/ytdl-queue-ext/queue
 
 # Path to the yt-dlp binary
 ytdlp = yt-dlp
@@ -313,7 +313,7 @@ func processQueue(path string, cfg runConfig) error {
 	if err := json.Unmarshal(data, &q); err != nil {
 		return fmt.Errorf("parse: %w", err)
 	}
-	if q.Schema != "ytdlp-queue/1" {
+	if q.Schema != "ytdl-queue/1" {
 		return fmt.Errorf("unsupported schema: %q", q.Schema)
 	}
 
