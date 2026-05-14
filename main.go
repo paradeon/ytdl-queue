@@ -53,22 +53,26 @@ type QueueFiles struct {
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 type appConfig struct {
-	QueueDir string
-	Ytdlp    string
-	SleepMin int
-	SleepMax int
-	Output   string
-	Dir      string
-	Interval int
+	QueueDir   string
+	Ytdlp      string
+	SleepMin   int
+	SleepMax   int
+	Output     string
+	Dir        string
+	Interval   int
+	MaxRetries int
+	RetryDelay int // seconds; doubles on each retry
 }
 
 func defaultAppConfig() appConfig {
 	return appConfig{
-		QueueDir: "~/.local/share/ytdlp-queue-ext/queue",
-		Ytdlp:    "yt-dlp",
-		SleepMin: 3,
-		SleepMax: 8,
-		Interval: 30,
+		QueueDir:   "~/.local/share/ytdlp-queue-ext/queue",
+		Ytdlp:      "yt-dlp",
+		SleepMin:   3,
+		SleepMax:   8,
+		Interval:   30,
+		MaxRetries: 3,
+		RetryDelay: 30,
 	}
 }
 
@@ -119,6 +123,14 @@ func loadConfig() appConfig {
 			if n, err := strconv.Atoi(val); err == nil {
 				cfg.Interval = n
 			}
+		case "max_retries":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.MaxRetries = n
+			}
+		case "retry_delay":
+			if n, err := strconv.Atoi(val); err == nil {
+				cfg.RetryDelay = n
+			}
 		}
 	}
 	return cfg
@@ -150,6 +162,12 @@ sleep_max = 8
 
 # Watch mode: how often to scan for new *.queue.json files (seconds)
 interval = 30
+
+# Retry on connection errors. max_retries is the number of additional attempts
+# after the first failure. retry_delay is the initial wait in seconds; it
+# doubles on each subsequent retry (30s → 60s → 120s).
+max_retries = 3
+retry_delay = 30
 `
 
 func ensureDefaultConfig() {
@@ -219,9 +237,43 @@ func resolveQueueArgs(args []string, queueDir string) ([]string, error) {
 
 // ─── Core download logic ──────────────────────────────────────────────────────
 
-// pipeFilteredStderr reads r line by line and writes to w, dropping the noisy
-// Python ResourceWarning lines yt-dlp emits when interrupted with Ctrl+C.
-func pipeFilteredStderr(r io.Reader, w io.Writer) {
+type stderrResult struct {
+	sawConnError     bool
+	sawUserInterrupt bool
+}
+
+// isConnectionError returns true for transient network errors worth retrying.
+func isConnectionError(line string) bool {
+	for _, p := range []string{
+		"Connection reset by peer",
+		"Connection timed out",
+		"Connection refused",
+		"EOF occurred in violation of protocol",
+		"Remote end closed connection",
+		"Network is unreachable",
+		"ConnectionResetError",
+		"BrokenPipeError",
+		"SSLEOFError",
+		"IncompleteRead",
+		"socket.timeout",
+		"timed out",
+		"HTTP Error 429",
+		"HTTP Error 500",
+		"HTTP Error 502",
+		"HTTP Error 503",
+		"HTTP Error 504",
+	} {
+		if strings.Contains(line, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// pipeFilteredStderr reads r line by line, drops noisy Python ResourceWarning
+// lines, and returns flags indicating what kind of failure was observed.
+func pipeFilteredStderr(r io.Reader, w io.Writer) stderrResult {
+	var res stderrResult
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -229,17 +281,26 @@ func pipeFilteredStderr(r io.Reader, w io.Writer) {
 			strings.Contains(line, "ResourceWarning: unclosed") {
 			continue
 		}
+		if strings.Contains(line, "Interrupted by user") {
+			res.sawUserInterrupt = true
+		}
+		if isConnectionError(line) {
+			res.sawConnError = true
+		}
 		fmt.Fprintln(w, line)
 	}
+	return res
 }
 
 type runConfig struct {
-	ytdlp    string
-	sleepMin int
-	sleepMax int
-	output   string
-	dir      string
-	markDone bool
+	ytdlp      string
+	sleepMin   int
+	sleepMax   int
+	output     string
+	dir        string
+	markDone   bool
+	maxRetries int
+	retryDelay time.Duration
 }
 
 func processQueue(path string, cfg runConfig) error {
@@ -294,19 +355,34 @@ func processQueue(path string, cfg runConfig) error {
 
 	fmt.Printf("$ %s %s\n\n", cfg.ytdlp, strings.Join(args, " "))
 
-	cmd := exec.Command(cfg.ytdlp, args...)
-	cmd.Stdout = os.Stdout
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("stderr pipe: %w", err)
-	}
+	delay := cfg.retryDelay
+	for attempt := 0; ; attempt++ {
+		cmd := exec.Command(cfg.ytdlp, args...)
+		cmd.Stdout = os.Stdout
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			return fmt.Errorf("stderr pipe: %w", err)
+		}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("yt-dlp start: %w", err)
+		}
+		res := pipeFilteredStderr(stderrPipe, os.Stderr)
+		runErr := cmd.Wait()
 
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("yt-dlp start: %w", err)
-	}
-	pipeFilteredStderr(stderrPipe, os.Stderr)
-	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("yt-dlp: %w", err)
+		if runErr == nil {
+			break // success
+		}
+		if res.sawUserInterrupt {
+			return fmt.Errorf("interrupted by user")
+		}
+		if res.sawConnError && attempt < cfg.maxRetries {
+			fmt.Fprintf(os.Stderr, "\nConnection error — retrying in %v (attempt %d/%d)...\n\n",
+				delay, attempt+1, cfg.maxRetries)
+			time.Sleep(delay)
+			delay *= 2
+			continue
+		}
+		return fmt.Errorf("yt-dlp: %w", runErr)
 	}
 
 	if cfg.markDone {
@@ -443,13 +519,15 @@ func cmdRun(args []string) int {
 	ac := loadConfig()
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	ytdlp     := fs.String("ytdlp",     ac.Ytdlp,    "path to yt-dlp binary")
-	sleepMin  := fs.Int("sleep-min",    ac.SleepMin,  "min sleep between episodes (seconds)")
-	sleepMax  := fs.Int("sleep-max",    ac.SleepMax,  "max sleep between episodes (seconds)")
-	output    := fs.String("output",    ac.Output,    "yt-dlp output template (-o)")
-	dir       := fs.String("dir",       ac.Dir,       "download directory (yt-dlp -P)")
-	queueDir  := fs.String("queue-dir", ac.QueueDir,  "queue directory (used when resolving item numbers)")
-	markDone  := fs.Bool("mark-done",   true,         "rename .queue.json to .queue.json.done on success")
+	ytdlp      := fs.String("ytdlp",       ac.Ytdlp,       "path to yt-dlp binary")
+	sleepMin   := fs.Int("sleep-min",      ac.SleepMin,    "min sleep between episodes (seconds)")
+	sleepMax   := fs.Int("sleep-max",      ac.SleepMax,    "max sleep between episodes (seconds)")
+	output     := fs.String("output",      ac.Output,      "yt-dlp output template (-o)")
+	dir        := fs.String("dir",         ac.Dir,         "download directory (yt-dlp -P)")
+	queueDir   := fs.String("queue-dir",   ac.QueueDir,    "queue directory (used when resolving item numbers)")
+	markDone   := fs.Bool("mark-done",     true,           "rename .queue.json to .queue.json.done on success")
+	maxRetries := fs.Int("max-retries",    ac.MaxRetries,  "retries on connection error (0 = no retry)")
+	retryDelay := fs.Int("retry-delay",    ac.RetryDelay,  "initial retry wait in seconds (doubles each retry)")
 	_ = fs.Parse(args)
 
 	if len(fs.Args()) == 0 {
@@ -465,12 +543,14 @@ func cmdRun(args []string) int {
 	}
 
 	cfg := runConfig{
-		ytdlp:    *ytdlp,
-		sleepMin: *sleepMin,
-		sleepMax: *sleepMax,
-		output:   *output,
-		dir:      *dir,
-		markDone: *markDone,
+		ytdlp:      *ytdlp,
+		sleepMin:   *sleepMin,
+		sleepMax:   *sleepMax,
+		output:     *output,
+		dir:        *dir,
+		markDone:   *markDone,
+		maxRetries: *maxRetries,
+		retryDelay: time.Duration(*retryDelay) * time.Second,
 	}
 
 	failed := 0
@@ -487,12 +567,14 @@ func cmdWatch(args []string) int {
 	ac := loadConfig()
 
 	fs := flag.NewFlagSet("watch", flag.ExitOnError)
-	ytdlp    := fs.String("ytdlp",    ac.Ytdlp,    "path to yt-dlp binary")
-	sleepMin := fs.Int("sleep-min",   ac.SleepMin,  "min sleep between episodes (seconds)")
-	sleepMax := fs.Int("sleep-max",   ac.SleepMax,  "max sleep between episodes (seconds)")
-	output   := fs.String("output",   ac.Output,    "yt-dlp output template (-o)")
-	dir      := fs.String("dir",      ac.Dir,       "download directory (yt-dlp -P)")
-	interval := fs.Int("interval",    ac.Interval,  "directory polling interval (seconds)")
+	ytdlp      := fs.String("ytdlp",      ac.Ytdlp,      "path to yt-dlp binary")
+	sleepMin   := fs.Int("sleep-min",     ac.SleepMin,   "min sleep between episodes (seconds)")
+	sleepMax   := fs.Int("sleep-max",     ac.SleepMax,   "max sleep between episodes (seconds)")
+	output     := fs.String("output",     ac.Output,     "yt-dlp output template (-o)")
+	dir        := fs.String("dir",        ac.Dir,        "download directory (yt-dlp -P)")
+	interval   := fs.Int("interval",      ac.Interval,   "directory polling interval (seconds)")
+	maxRetries := fs.Int("max-retries",   ac.MaxRetries, "retries on connection error (0 = no retry)")
+	retryDelay := fs.Int("retry-delay",   ac.RetryDelay, "initial retry wait in seconds (doubles each retry)")
 	_ = fs.Parse(args)
 
 	queueDir, ok := resolveQueueDir(ac, fs.Args())
@@ -502,12 +584,14 @@ func cmdWatch(args []string) int {
 	}
 
 	cfg := runConfig{
-		ytdlp:    *ytdlp,
-		sleepMin: *sleepMin,
-		sleepMax: *sleepMax,
-		output:   *output,
-		dir:      *dir,
-		markDone: true,
+		ytdlp:      *ytdlp,
+		sleepMin:   *sleepMin,
+		sleepMax:   *sleepMax,
+		output:     *output,
+		dir:        *dir,
+		markDone:   true,
+		maxRetries: *maxRetries,
+		retryDelay: time.Duration(*retryDelay) * time.Second,
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -561,13 +645,15 @@ func cmdConfig(args []string) int {
 	}
 
 	fmt.Printf("Config file: %s\n\n", p)
-	fmt.Printf("  queue_dir = %s\n", ac.QueueDir)
-	fmt.Printf("  ytdlp     = %s\n", ac.Ytdlp)
-	fmt.Printf("  sleep_min = %d\n", ac.SleepMin)
-	fmt.Printf("  sleep_max = %d\n", ac.SleepMax)
-	fmt.Printf("  dir       = %s\n", orBlank(ac.Dir, "(not set)"))
-	fmt.Printf("  output    = %s\n", orBlank(ac.Output, "(not set)"))
-	fmt.Printf("  interval  = %d\n", ac.Interval)
+	fmt.Printf("  queue_dir   = %s\n", ac.QueueDir)
+	fmt.Printf("  ytdlp       = %s\n", ac.Ytdlp)
+	fmt.Printf("  sleep_min   = %d\n", ac.SleepMin)
+	fmt.Printf("  sleep_max   = %d\n", ac.SleepMax)
+	fmt.Printf("  dir         = %s\n", orBlank(ac.Dir, "(not set)"))
+	fmt.Printf("  output      = %s\n", orBlank(ac.Output, "(not set)"))
+	fmt.Printf("  interval    = %d\n", ac.Interval)
+	fmt.Printf("  max_retries = %d\n", ac.MaxRetries)
+	fmt.Printf("  retry_delay = %d\n", ac.RetryDelay)
 	return 0
 }
 
@@ -597,6 +683,8 @@ run flags:
   --dir <path>        download directory (yt-dlp -P), ~ is expanded
   --queue-dir <path>  queue directory used when resolving item numbers
   --mark-done         rename .queue.json to .queue.json.done on success (default: true)
+  --max-retries <n>   retries on connection error, 0 to disable (default: 3)
+  --retry-delay <n>   initial retry wait in seconds, doubles each time (default: 30)
 
 watch flags:
   --ytdlp <path>      yt-dlp binary
@@ -605,6 +693,8 @@ watch flags:
   --output <tmpl>     yt-dlp -o output template
   --dir <path>        download directory (yt-dlp -P)
   --interval <n>      directory poll interval (seconds)
+  --max-retries <n>   retries on connection error (default: 3)
+  --retry-delay <n>   initial retry wait in seconds (default: 30)
 
 Examples:
   ytdlp-queue list
