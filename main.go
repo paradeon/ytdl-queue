@@ -51,6 +51,7 @@ type QueueFiles struct {
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 type appConfig struct {
+	QueueDir string
 	Ytdlp    string
 	SleepMin int
 	SleepMax int
@@ -61,6 +62,7 @@ type appConfig struct {
 
 func defaultAppConfig() appConfig {
 	return appConfig{
+		QueueDir: "~/.local/share/ytdlp-queue-ext/queue",
 		Ytdlp:    "yt-dlp",
 		SleepMin: 3,
 		SleepMax: 8,
@@ -77,7 +79,6 @@ func configPath() string {
 	return filepath.Join(base, "ytdlp-queue", "config")
 }
 
-// loadConfig reads the config file; missing file is silently ignored.
 func loadConfig() appConfig {
 	cfg := defaultAppConfig()
 	data, err := os.ReadFile(configPath())
@@ -96,6 +97,8 @@ func loadConfig() appConfig {
 		key := strings.TrimSpace(line[:idx])
 		val := strings.TrimSpace(line[idx+1:])
 		switch key {
+		case "queue_dir":
+			cfg.QueueDir = val
 		case "ytdlp":
 			cfg.Ytdlp = val
 		case "sleep_min":
@@ -125,6 +128,10 @@ const defaultConfigText = `# ytdlp-queue configuration
 # Keys and their built-in defaults are shown below.
 # Uncomment and edit any line to override.
 
+# Directory scanned by 'list' and 'watch'. Must match the browser extension's
+# queue directory setting. ~ is expanded.
+queue_dir = ~/.local/share/ytdlp-queue-ext/queue
+
 # Path to the yt-dlp binary
 ytdlp = yt-dlp
 
@@ -143,7 +150,6 @@ sleep_max = 8
 interval = 30
 `
 
-// ensureDefaultConfig writes the skeleton config on first run.
 func ensureDefaultConfig() {
 	p := configPath()
 	if _, err := os.Stat(p); err == nil {
@@ -164,6 +170,16 @@ func expandHome(p string) string {
 		}
 	}
 	return p
+}
+
+func resolveQueueDir(ac appConfig, positional []string) (string, bool) {
+	if len(positional) > 0 {
+		return positional[0], true
+	}
+	if ac.QueueDir != "" {
+		return ac.QueueDir, true
+	}
+	return "", false
 }
 
 // ─── Core download logic ──────────────────────────────────────────────────────
@@ -251,6 +267,122 @@ func processQueue(path string, cfg runConfig) error {
 
 // ─── Subcommands ──────────────────────────────────────────────────────────────
 
+func cmdList(args []string) int {
+	ac := loadConfig()
+
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	showDone := fs.Bool("done", false, "also show completed (.queue.json.done) items")
+	_ = fs.Parse(args)
+
+	queueDir, ok := resolveQueueDir(ac, fs.Args())
+	if !ok {
+		fmt.Fprintln(os.Stderr, "error: no queue directory (set queue_dir in config or pass as argument)")
+		return 1
+	}
+	dir := expandHome(queueDir)
+
+	pending, err := filepath.Glob(filepath.Join(dir, "*.queue.json"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	var done []string
+	if *showDone {
+		done, _ = filepath.Glob(filepath.Join(dir, "*.queue.json.done"))
+	}
+
+	total := len(pending) + len(done)
+	if total == 0 {
+		fmt.Printf("Queue: %s\n\nNo items.\n", dir)
+		return 0
+	}
+
+	fmt.Printf("Queue: %s\n\n", dir)
+
+	printItem := func(i int, path string, isDone bool) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Printf("  %d  %s\n     (unreadable: %v)\n\n", i, filepath.Base(path), err)
+			return
+		}
+		var q QueueFile
+		if err := json.Unmarshal(data, &q); err != nil {
+			fmt.Printf("  %d  %s\n     (invalid JSON: %v)\n\n", i, filepath.Base(path), err)
+			return
+		}
+
+		epCount := len(q.SelectedEpisodes)
+		epStr := fmt.Sprintf("%d ep", epCount)
+		if epCount == 1 {
+			ep := q.SelectedEpisodes[0]
+			if ep.Number > 0 {
+				epStr = fmt.Sprintf("Ep.%d", ep.Number)
+			}
+		} else if epCount > 1 && epCount <= 4 {
+			nums := make([]string, 0, epCount)
+			allHaveNum := true
+			for _, ep := range q.SelectedEpisodes {
+				if ep.Number == 0 {
+					allHaveNum = false
+					break
+				}
+				nums = append(nums, fmt.Sprintf("Ep.%d", ep.Number))
+			}
+			if allHaveNum {
+				epStr = strings.Join(nums, ", ")
+			}
+		} else if epCount > 4 {
+			first := q.SelectedEpisodes[0]
+			last := q.SelectedEpisodes[epCount-1]
+			if first.Number > 0 && last.Number > 0 {
+				epStr = fmt.Sprintf("%d ep (Ep.%d–Ep.%d)", epCount, first.Number, last.Number)
+			}
+		}
+
+		date := q.QueuedAt
+		if len(date) >= 10 {
+			date = date[:10]
+		}
+
+		tag := ""
+		if isDone {
+			tag = " [done]"
+		}
+
+		// Check whether the supporting files are present
+		infoOK := "✓"
+		if _, err := os.Stat(expandHome(q.Files.InfoJSON)); err != nil {
+			infoOK = "✗"
+		}
+		cookOK := "✓"
+		if _, err := os.Stat(expandHome(q.Files.Cookies)); err != nil {
+			cookOK = "✗"
+		}
+
+		fmt.Printf("  %d  %s%s\n", i, filepath.Base(path), tag)
+		fmt.Printf("     %s · %s · %s · %s  [info %s  cookies %s]\n\n",
+			q.Title, epStr, q.SelectedFormatID, date, infoOK, cookOK)
+	}
+
+	idx := 1
+	for _, p := range pending {
+		printItem(idx, p, false)
+		idx++
+	}
+	for _, p := range done {
+		printItem(idx, p, true)
+		idx++
+	}
+
+	switch {
+	case *showDone && len(done) > 0:
+		fmt.Printf("%d pending, %d done\n", len(pending), len(done))
+	default:
+		fmt.Printf("%d pending\n", len(pending))
+	}
+	return 0
+}
+
 func cmdRun(args []string) int {
 	ac := loadConfig()
 
@@ -301,13 +433,11 @@ func cmdWatch(args []string) int {
 	interval := fs.Int("interval",    ac.Interval,  "directory polling interval (seconds)")
 	_ = fs.Parse(args)
 
-	positional := fs.Args()
-	if len(positional) == 0 {
-		fmt.Fprintln(os.Stderr, "error: no directory specified")
-		fmt.Fprintln(os.Stderr, "usage: ytdlp-queue watch [flags] <dir>")
+	queueDir, ok := resolveQueueDir(ac, fs.Args())
+	if !ok {
+		fmt.Fprintln(os.Stderr, "error: no queue directory (set queue_dir in config or pass as argument)")
 		return 1
 	}
-	watchDir := positional[0]
 
 	cfg := runConfig{
 		ytdlp:    *ytdlp,
@@ -321,11 +451,11 @@ func cmdWatch(args []string) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
-	fmt.Printf("Watching %s for *.queue.json (polling every %ds)\n", watchDir, *interval)
+	fmt.Printf("Watching %s for *.queue.json (polling every %ds)\n", queueDir, *interval)
 	fmt.Println("Press Ctrl+C to stop.\n")
 
 	scan := func() {
-		matches, err := filepath.Glob(filepath.Join(expandHome(watchDir), "*.queue.json"))
+		matches, err := filepath.Glob(filepath.Join(expandHome(queueDir), "*.queue.json"))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "glob error: %v\n", err)
 			return
@@ -369,6 +499,7 @@ func cmdConfig(args []string) int {
 	}
 
 	fmt.Printf("Config file: %s\n\n", p)
+	fmt.Printf("  queue_dir = %s\n", ac.QueueDir)
 	fmt.Printf("  ytdlp     = %s\n", ac.Ytdlp)
 	fmt.Printf("  sleep_min = %d\n", ac.SleepMin)
 	fmt.Printf("  sleep_max = %d\n", ac.SleepMax)
@@ -384,13 +515,17 @@ func printUsage() {
 	fmt.Printf(`ytdlp-queue %s — run downloads from queue files written by the browser extension
 
 Usage:
-  ytdlp-queue run    [flags] <file.queue.json>...
-  ytdlp-queue watch  [flags] <dir>
+  ytdlp-queue list   [--done] [<dir>]
+  ytdlp-queue run    [flags]  <file.queue.json>...
+  ytdlp-queue watch  [flags]  [<dir>]
   ytdlp-queue config
   ytdlp-queue <file.queue.json>...    (shorthand for run)
 
 Defaults are read from %s.
 CLI flags always override the config file.
+
+list flags:
+  --done              also show completed (.queue.json.done) items
 
 run flags:
   --ytdlp <path>      yt-dlp binary
@@ -409,10 +544,12 @@ watch flags:
   --interval <n>      directory poll interval (seconds)
 
 Examples:
+  ytdlp-queue list
+  ytdlp-queue list --done
   ytdlp-queue run iyf_bkV6eZZM1KD.queue.json
   ytdlp-queue run --dir ~/Videos iyf_*.queue.json
-  ytdlp-queue watch ~/.local/share/ytdlp-queue-ext/queue
-  ytdlp-queue watch --dir ~/Videos ~/.local/share/ytdlp-queue-ext/queue
+  ytdlp-queue watch
+  ytdlp-queue watch --dir ~/Videos
 `, version, configPath())
 }
 
@@ -426,6 +563,8 @@ func main() {
 
 	var code int
 	switch os.Args[1] {
+	case "list", "ls":
+		code = cmdList(os.Args[2:])
 	case "run":
 		code = cmdRun(os.Args[2:])
 	case "watch":
